@@ -4,6 +4,7 @@ A JMeter based test runner for the Farming Operation Data Store (FODS).
 
 > **Naming:** The Farming Data Model (FDM) has been rebranded as the Farming Operation Data Store (FODS). The repository, CDP service names, hostnames and S3 bucket retain the `fcp-fdm` prefix for backwards compatibility with CDP.
 
+- [Code quality checks](#code-quality-checks)
 - [Licence](#licence)
   - [About the licence](#about-the-licence)
 
@@ -83,6 +84,11 @@ AUTH_ENABLED=false
 ```
 
 When disabled, the test suite skips token acquisition and does not add Authorization headers to requests.
+
+## Code quality checks
+
+After installing the development dependencies, run `npm run check` locally before opening a pull
+request. CI runs the same code quality checks.
 
 ## Licence
 
