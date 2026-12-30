@@ -10,8 +10,8 @@
 
     <hashTree>
 
-      <!-- Setup Thread Group (pre-requisite) -->
-      <SetupThreadGroup guiclass="SetupThreadGroupGui" testclass="SetupThreadGroup" testname="Pre-requisite Setup Thread Group" enabled="true">
+      <!-- Ingestion test (setUp thread group): runs to completion before the API read load starts -->
+      <SetupThreadGroup guiclass="SetupThreadGroupGui" testclass="SetupThreadGroup" testname="Ingestion test" enabled="true">
         <intProp name="ThreadGroup.num_threads">1</intProp>
         <intProp name="ThreadGroup.ramp_time">1</intProp>
         <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
@@ -22,28 +22,6 @@
         </elementProp>
       </SetupThreadGroup>
       <hashTree>
-        <IfController guiclass="IfControllerPanel" testclass="IfController" testname="Run pre-requisite simulate messages API" enabled="true">
-          <!-- Run unless -Jdisable_events=true -->
-          <stringProp name="IfController.condition">${__groovy(!'true'.equalsIgnoreCase(props.get('disable_events')))}</stringProp>
-          <boolProp name="IfController.evaluateAll">false</boolProp>
-        </IfController>
-        <hashTree>
-          <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="Simulate Messages API" enabled="true">
-            <stringProp name="HTTPSampler.domain">${__P(event_domain, fcp-fdm-event-publisher-stub.${__P(env)}.cdp-int.defra.cloud)}</stringProp>
-            <stringProp name="HTTPSampler.protocol">${__P(protocol, https)}</stringProp>
-            <stringProp name="HTTPSampler.port">${__P(event_port, 3002)}</stringProp>
-            <stringProp name="HTTPSampler.path">/api/v1/simulate?repetitions=5000</stringProp>
-            <stringProp name="HTTPSampler.method">POST</stringProp>
-            <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
-            <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
-            <boolProp name="HTTPSampler.postBodyRaw">false</boolProp>
-            <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
-              <collectionProp name="Arguments.arguments"/>
-            </elementProp>
-          </HTTPSamplerProxy>
-          <hashTree/>
-        </hashTree>
-
         <!-- Get Microsoft Entra Token -->
         <IfController guiclass="IfControllerPanel" testclass="IfController" testname="Get token if auth enabled" enabled="true">
           <stringProp name="IfController.condition">${__groovy('true'.equalsIgnoreCase(props.get('auth_enabled')))}</stringProp>
@@ -139,16 +117,414 @@ props.put(&quot;access_token&quot;, vars.get(&quot;access_token&quot;))</stringP
           <hashTree/>
         </hashTree>
         </hashTree>
+
+        <!-- Measure how quickly FODS ingests events: publish a known volume through the publisher stub, wait
+             for the records to be readable from the API, then count their events. The phase variable moves
+             through baseline, publish, wait, count and done. Skipped when -Jdisable_events=true. -->
+        <IfController guiclass="IfControllerPanel" testclass="IfController" testname="Measure event ingestion" enabled="true">
+          <stringProp name="IfController.condition">${__groovy(!'true'.equalsIgnoreCase(props.get('disable_events')))}</stringProp>
+          <boolProp name="IfController.evaluateAll">false</boolProp>
+        </IfController>
+        <hashTree>
+          <JSR223Sampler guiclass="TestBeanGUI" testclass="JSR223Sampler" testname="Prepare ingestion test" enabled="true">
+            <stringProp name="scriptLanguage">groovy</stringProp>
+            <stringProp name="parameters"></stringProp>
+            <stringProp name="filename"></stringProp>
+            <stringProp name="cacheKey">true</stringProp>
+            <stringProp name="script">// Split the repetitions evenly across the publishers, and work out how many records and events to expect
+long repetitions = (props.get('ingest_repetitions') ?: '230') as long
+long publishers = Math.max(1L, Math.min((props.get('ingest_publishers') ?: '10') as long, repetitions))
+long eventsPerRepetition = (props.get('ingest_events_per_repetition') ?: '44') as long
+String recordsPerRepetition = props.get('ingest_records_per_repetition') ?: 'messages:13,documents:3,crm:3,payments:6'
+
+def collections = []
+recordsPerRepetition.split(',').each { entry -&gt;
+    def (name, count) = entry.trim().split(':')
+    collections &lt;&lt; name
+    vars.put('expected_' + name, String.valueOf((count as long) * repetitions))
+}
+
+vars.put('collections', collections.join(','))
+vars.put('repetitions', String.valueOf(repetitions))
+vars.put('publishers', String.valueOf(publishers))
+vars.put('expected_events', String.valueOf(eventsPerRepetition * repetitions))
+vars.put('ingest_error', '')
+vars.put('ingest_start', '')
+
+// Two passes over the collections: the first reads the baseline, the second checks nothing is still arriving
+vars.put('phase', 'baseline')
+vars.put('pass', '1')
+vars.put('collection_index', '0')
+vars.put('collection', collections[0])
+vars.put('delay_ms', '0')
+log.info('Ingestion test: ' + repetitions + ' repetitions across ' + publishers + ' publishers, expecting ' + eventsPerRepetition * repetitions + ' events')</stringProp>
+          </JSR223Sampler>
+          <hashTree/>
+          <WhileController guiclass="WhileControllerGui" testclass="WhileController" testname="Read baseline" enabled="true">
+            <stringProp name="WhileController.condition">${__groovy(vars.get('phase') == 'baseline')}</stringProp>
+          </WhileController>
+          <hashTree>
+            <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="Read baseline" enabled="true">
+              <stringProp name="HTTPSampler.domain">${__P(domain, fcp-fdm.${__P(env)}.cdp-int.defra.cloud)}</stringProp>
+              <stringProp name="HTTPSampler.protocol">${__P(protocol, https)}</stringProp>
+              <stringProp name="HTTPSampler.port">${__P(port, 3000)}</stringProp>
+              <stringProp name="HTTPSampler.path">/api/v1/${collection}?page=1&amp;pageSize=1</stringProp>
+              <stringProp name="HTTPSampler.method">GET</stringProp>
+              <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
+              <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+              <boolProp name="HTTPSampler.postBodyRaw">false</boolProp>
+              <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
+                <collectionProp name="Arguments.arguments"/>
+              </elementProp>
+            </HTTPSamplerProxy>
+            <hashTree>
+              <ConstantTimer guiclass="ConstantTimerGui" testclass="ConstantTimer" testname="Settle time" enabled="true">
+                <stringProp name="ConstantTimer.delay">${delay_ms}</stringProp>
+              </ConstantTimer>
+              <hashTree/>
+              <HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="Authorization Header" enabled="true">
+                <collectionProp name="HeaderManager.headers">
+                  <elementProp name="" elementType="Header">
+                    <stringProp name="Header.name">Authorization</stringProp>
+                    <stringProp name="Header.value">Bearer ${__P(access_token)}</stringProp>
+                  </elementProp>
+                </collectionProp>
+              </HeaderManager>
+              <hashTree/>
+              <JSR223PostProcessor guiclass="TestBeanGUI" testclass="JSR223PostProcessor" testname="Record baseline" enabled="true">
+                <stringProp name="scriptLanguage">groovy</stringProp>
+                <stringProp name="parameters"></stringProp>
+                <stringProp name="filename"></stringProp>
+                <stringProp name="cacheKey">true</stringProp>
+                <stringProp name="script">import groovy.json.JsonSlurper
+
+// Lists are sorted newest first, so page 1 of size 1 is the newest record. Everything created after it
+// belongs to this test
+def collections = vars.get('collections').split(',')
+String collection = vars.get('collection')
+int index = vars.get('collection_index') as int
+boolean firstPass = vars.get('pass') == '1'
+
+if (prev.getResponseCode() != '200') {
+    vars.put('ingest_error', 'Could not read baseline for ' + collection + ' (HTTP ' + prev.getResponseCode() + ')')
+    vars.put('phase', 'done')
+    return
+}
+
+def records = new JsonSlurper().parseText(prev.getResponseDataAsString()).data.values().first()
+String newest = records ? records[0].created : ''
+
+if (firstPass) {
+    vars.put('baseline_' + collection, newest)
+} else if (newest != vars.get('baseline_' + collection)) {
+    vars.put('ingest_error', 'FODS is still ingesting other events (new ' + collection + ' are arriving). Wait for its queue to empty, then run again')
+    vars.put('phase', 'done')
+    return
+}
+
+vars.put('delay_ms', '0')
+index++
+if (index == collections.size()) {
+    index = 0
+    if (firstPass) {
+        vars.put('pass', '2')
+        vars.put('delay_ms', '5000')
+    } else {
+        vars.put('phase', 'publish')
+        vars.put('publisher', '1')
+    }
+}
+vars.put('collection_index', String.valueOf(index))
+vars.put('collection', collections[index])</stringProp>
+              </JSR223PostProcessor>
+              <hashTree/>
+            </hashTree>
+          </hashTree>
+          <IfController guiclass="IfControllerPanel" testclass="IfController" testname="Publish and wait if ready" enabled="true">
+            <stringProp name="IfController.condition">${__groovy(vars.get('phase') == 'publish')}</stringProp>
+            <boolProp name="IfController.evaluateAll">false</boolProp>
+          </IfController>
+          <hashTree>
+            <!-- Timed from the first publish request until the expected records are readable from the API -->
+            <TransactionController guiclass="TransactionControllerGui" testclass="TransactionController" testname="Ingest events" enabled="true">
+              <boolProp name="TransactionController.includeTimers">true</boolProp>
+              <boolProp name="TransactionController.parent">false</boolProp>
+            </TransactionController>
+            <hashTree>
+              <WhileController guiclass="WhileControllerGui" testclass="WhileController" testname="Publish in parallel" enabled="true">
+                <stringProp name="WhileController.condition">${__groovy(vars.get('phase') == 'publish')}</stringProp>
+              </WhileController>
+              <hashTree>
+                <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="Publish events" enabled="true">
+                  <stringProp name="HTTPSampler.domain">${__P(event_domain, fcp-fdm-event-publisher-stub.${__P(env)}.cdp-int.defra.cloud)}</stringProp>
+                  <stringProp name="HTTPSampler.protocol">${__P(protocol, https)}</stringProp>
+                  <stringProp name="HTTPSampler.port">${__P(event_port, 3002)}</stringProp>
+                  <stringProp name="HTTPSampler.path">/api/v1/simulate?repetitions=${publisher_repetitions}</stringProp>
+                  <stringProp name="HTTPSampler.method">POST</stringProp>
+                  <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
+                  <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+                  <boolProp name="HTTPSampler.postBodyRaw">false</boolProp>
+                  <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
+                    <collectionProp name="Arguments.arguments"/>
+                  </elementProp>
+                </HTTPSamplerProxy>
+                <hashTree>
+                  <JSR223PreProcessor guiclass="TestBeanGUI" testclass="JSR223PreProcessor" testname="Set repetitions for this publisher" enabled="true">
+                    <stringProp name="scriptLanguage">groovy</stringProp>
+                    <stringProp name="parameters"></stringProp>
+                    <stringProp name="filename"></stringProp>
+                    <stringProp name="cacheKey">true</stringProp>
+                    <stringProp name="script">// When the repetitions don't divide exactly, the first few publishers get one extra
+long repetitions = vars.get('repetitions') as long
+long publishers = vars.get('publishers') as long
+long publisher = vars.get('publisher') as long
+vars.put('publisher_repetitions', String.valueOf(repetitions.intdiv(publishers) + (publisher &lt;= repetitions % publishers ? 1 : 0)))</stringProp>
+                  </JSR223PreProcessor>
+                  <hashTree/>
+                  <JSR223PostProcessor guiclass="TestBeanGUI" testclass="JSR223PostProcessor" testname="Record publish" enabled="true">
+                    <stringProp name="scriptLanguage">groovy</stringProp>
+                    <stringProp name="parameters"></stringProp>
+                    <stringProp name="filename"></stringProp>
+                    <stringProp name="cacheKey">true</stringProp>
+                    <stringProp name="script">// Ingestion is timed from when the first publish request was sent
+if (!vars.get('ingest_start')) {
+    vars.put('ingest_start', String.valueOf(prev.getStartTime()))
+}
+
+// The stub responds 202 and publishes in the background, so anything else means events will be missing
+if (prev.getResponseCode() != '202') {
+    prev.setSuccessful(false)
+    vars.put('ingest_error', 'Publish request failed (HTTP ' + prev.getResponseCode() + ')')
+    vars.put('phase', 'done')
+    return
+}
+
+long publisher = vars.get('publisher') as long
+if (publisher == (vars.get('publishers') as long)) {
+    vars.put('phase', 'wait')
+}
+vars.put('publisher', String.valueOf(publisher + 1))</stringProp>
+                  </JSR223PostProcessor>
+                  <hashTree/>
+                </hashTree>
+              </hashTree>
+              <WhileController guiclass="WhileControllerGui" testclass="WhileController" testname="Wait for records" enabled="true">
+                <stringProp name="WhileController.condition">${__groovy(vars.get('phase') == 'wait')}</stringProp>
+              </WhileController>
+              <hashTree>
+                <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="Wait for records (poll)" enabled="true">
+                  <stringProp name="HTTPSampler.domain">${__P(domain, fcp-fdm.${__P(env)}.cdp-int.defra.cloud)}</stringProp>
+                  <stringProp name="HTTPSampler.protocol">${__P(protocol, https)}</stringProp>
+                  <stringProp name="HTTPSampler.port">${__P(port, 3000)}</stringProp>
+                  <stringProp name="HTTPSampler.path">/api/v1/${collection}?page=${__V(expected_${collection})}&amp;pageSize=1</stringProp>
+                  <stringProp name="HTTPSampler.method">GET</stringProp>
+                  <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
+                  <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+                  <boolProp name="HTTPSampler.postBodyRaw">false</boolProp>
+                  <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
+                    <collectionProp name="Arguments.arguments"/>
+                  </elementProp>
+                </HTTPSamplerProxy>
+                <hashTree>
+                  <ConstantTimer guiclass="ConstantTimerGui" testclass="ConstantTimer" testname="Poll interval" enabled="true">
+                    <stringProp name="ConstantTimer.delay">${__P(ingest_poll_interval_ms,2000)}</stringProp>
+                  </ConstantTimer>
+                  <hashTree/>
+                  <HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="Authorization Header" enabled="true">
+                    <collectionProp name="HeaderManager.headers">
+                      <elementProp name="" elementType="Header">
+                        <stringProp name="Header.name">Authorization</stringProp>
+                        <stringProp name="Header.value">Bearer ${__P(access_token)}</stringProp>
+                      </elementProp>
+                    </collectionProp>
+                  </HeaderManager>
+                  <hashTree/>
+                  <JSR223PostProcessor guiclass="TestBeanGUI" testclass="JSR223PostProcessor" testname="Check records" enabled="true">
+                    <stringProp name="scriptLanguage">groovy</stringProp>
+                    <stringProp name="parameters"></stringProp>
+                    <stringProp name="filename"></stringProp>
+                    <stringProp name="cacheKey">true</stringProp>
+                    <stringProp name="script">import groovy.json.JsonSlurper
+
+// The page number is the number of records expected, with one record per page. Once that record is newer
+// than the baseline, all the expected records exist
+def collections = vars.get('collections').split(',')
+String collection = vars.get('collection')
+int index = vars.get('collection_index') as int
+
+if (prev.getResponseCode() == '200') {
+    def records = new JsonSlurper().parseText(prev.getResponseDataAsString()).data.values().first()
+    if (records &amp;&amp; records[0].created &gt; vars.get('baseline_' + collection)) {
+        index++
+        if (index == collections.size()) {
+            index = 0
+            vars.put('phase', 'count')
+            vars.put('page', '1')
+            vars.put('counted_events', '0')
+            vars.put('first_received', '')
+            vars.put('last_received', '')
+            vars.put('delay_ms', '0')
+        }
+        vars.put('collection_index', String.valueOf(index))
+        vars.put('collection', collections[index])
+        return
+    }
+}
+
+long elapsedMs = prev.getEndTime() - (vars.get('ingest_start') as long)
+if (elapsedMs &gt;= ((props.get('ingest_timeout_seconds') ?: '600') as long) * 1000) {
+    prev.setSuccessful(false)
+    vars.put('ingest_error', 'Timed out after ' + elapsedMs.intdiv(1000) + 's waiting for ' + vars.get('expected_' + collection) + ' ' + collection)
+    vars.put('phase', 'done')
+}</stringProp>
+                  </JSR223PostProcessor>
+                  <hashTree/>
+                </hashTree>
+              </hashTree>
+            </hashTree>
+          </hashTree>
+          <WhileController guiclass="WhileControllerGui" testclass="WhileController" testname="Count events" enabled="true">
+            <stringProp name="WhileController.condition">${__groovy(vars.get('phase') == 'count')}</stringProp>
+          </WhileController>
+          <hashTree>
+            <HTTPSamplerProxy guiclass="HttpTestSampleGui" testclass="HTTPSamplerProxy" testname="Count events" enabled="true">
+              <stringProp name="HTTPSampler.domain">${__P(domain, fcp-fdm.${__P(env)}.cdp-int.defra.cloud)}</stringProp>
+              <stringProp name="HTTPSampler.protocol">${__P(protocol, https)}</stringProp>
+              <stringProp name="HTTPSampler.port">${__P(port, 3000)}</stringProp>
+              <stringProp name="HTTPSampler.path">/api/v1/${collection}?page=${page}&amp;pageSize=100&amp;includeEvents=true</stringProp>
+              <stringProp name="HTTPSampler.method">GET</stringProp>
+              <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
+              <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
+              <boolProp name="HTTPSampler.postBodyRaw">false</boolProp>
+              <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
+                <collectionProp name="Arguments.arguments"/>
+              </elementProp>
+            </HTTPSamplerProxy>
+            <hashTree>
+              <ConstantTimer guiclass="ConstantTimerGui" testclass="ConstantTimer" testname="Recount delay" enabled="true">
+                <stringProp name="ConstantTimer.delay">${delay_ms}</stringProp>
+              </ConstantTimer>
+              <hashTree/>
+              <HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="Authorization Header" enabled="true">
+                <collectionProp name="HeaderManager.headers">
+                  <elementProp name="" elementType="Header">
+                    <stringProp name="Header.name">Authorization</stringProp>
+                    <stringProp name="Header.value">Bearer ${__P(access_token)}</stringProp>
+                  </elementProp>
+                </collectionProp>
+              </HeaderManager>
+              <hashTree/>
+              <JSR223PostProcessor guiclass="TestBeanGUI" testclass="JSR223PostProcessor" testname="Add up events" enabled="true">
+                <stringProp name="scriptLanguage">groovy</stringProp>
+                <stringProp name="parameters"></stringProp>
+                <stringProp name="filename"></stringProp>
+                <stringProp name="cacheKey">true</stringProp>
+                <stringProp name="script">import groovy.json.JsonSlurper
+
+// Page through every record this test created, counting its events and finding the first and last time
+// FODS received one. These are FODS's own timestamps, so polling doesn't affect them
+def collections = vars.get('collections').split(',')
+String collection = vars.get('collection')
+int index = vars.get('collection_index') as int
+long expected = vars.get('expected_events') as long
+long counted = vars.get('counted_events') as long
+long elapsedMs = prev.getEndTime() - (vars.get('ingest_start') as long)
+boolean timedOut = elapsedMs &gt;= ((props.get('ingest_timeout_seconds') ?: '600') as long) * 1000
+
+vars.put('delay_ms', '0')
+
+if (prev.getResponseCode() != '200') {
+    vars.put('ingest_error', 'Could not count events in ' + collection + ' (HTTP ' + prev.getResponseCode() + ')')
+    vars.put('phase', 'done')
+    return
+}
+
+def records = new JsonSlurper().parseText(prev.getResponseDataAsString()).data.values().first()
+def created = records.findAll { it.created &gt; vars.get('baseline_' + collection) }
+def received = created.collectMany { it.events*.received }
+
+counted += received.size()
+vars.put('counted_events', String.valueOf(counted))
+if (received) {
+    String first = vars.get('first_received')
+    String last = vars.get('last_received')
+    vars.put('first_received', first ? [first, received.min()].min() : received.min())
+    vars.put('last_received', last ? [last, received.max()].max() : received.max())
+}
+
+if (created.size() == 100) {
+    vars.put('page', String.valueOf((vars.get('page') as long) + 1))
+    return
+}
+
+vars.put('page', '1')
+index++
+if (index == collections.size()) {
+    index = 0
+    if (counted == expected) {
+        vars.put('phase', 'done')
+    } else if (counted &gt; expected) {
+        vars.put('ingest_error', 'Counted ' + counted + ' events but expected ' + expected + '. Either something else published events during the test, or the expected counts no longer match the stub')
+        vars.put('phase', 'done')
+    } else if (timedOut) {
+        vars.put('ingest_error', 'Only ' + counted + ' of ' + expected + ' events were added to records. Check the FODS logs and dead letter queue')
+        vars.put('phase', 'done')
+    } else {
+        // The last few events update records that already exist, so may still be arriving: count again
+        vars.put('counted_events', '0')
+        vars.put('first_received', '')
+        vars.put('last_received', '')
+        vars.put('delay_ms', props.get('ingest_poll_interval_ms') ?: '2000')
+    }
+}
+vars.put('collection_index', String.valueOf(index))
+vars.put('collection', collections[index])</stringProp>
+              </JSR223PostProcessor>
+              <hashTree/>
+            </hashTree>
+          </hashTree>
+          <JSR223Sampler guiclass="TestBeanGUI" testclass="JSR223Sampler" testname="Verify events ingested" enabled="true">
+            <stringProp name="scriptLanguage">groovy</stringProp>
+            <stringProp name="parameters"></stringProp>
+            <stringProp name="filename"></stringProp>
+            <stringProp name="cacheKey">true</stringProp>
+            <stringProp name="script">import java.time.Duration
+import java.time.Instant
+
+// Report the result of the ingestion test. This sampler fails if the events were not all ingested
+String error = vars.get('ingest_error')
+
+if (error) {
+    SampleResult.setSuccessful(false)
+    SampleResult.setResponseCode('500')
+    SampleResult.setResponseMessage(error)
+    log.error('Ingestion test failed: ' + error)
+    return error
+}
+
+long events = vars.get('counted_events') as long
+Instant first = Instant.parse(vars.get('first_received'))
+Instant last = Instant.parse(vars.get('last_received'))
+double seconds = Math.max(1L, Duration.between(first, last).toMillis()) / 1000d
+String summary = String.format('Ingested %d events in %.1fs (%.1f events/s, %s publishers)', events, seconds, events / seconds, vars.get('publishers'))
+
+SampleResult.setResponseCode('200')
+SampleResult.setResponseMessage(summary)
+log.info(summary)
+return summary</stringProp>
+          </JSR223Sampler>
+          <hashTree/>
+        </hashTree>
       </hashTree>
 
-      <!-- Main Thread Group -->
-      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="Thread Group">
-        <intProp name="ThreadGroup.num_threads">75</intProp>
-        <intProp name="ThreadGroup.ramp_time">30</intProp>
+      <!-- API read load -->
+      <ThreadGroup guiclass="ThreadGroupGui" testclass="ThreadGroup" testname="API read load">
+        <stringProp name="ThreadGroup.num_threads">${__P(api_threads,75)}</stringProp>
+        <stringProp name="ThreadGroup.ramp_time">${__P(api_ramp_up_seconds,30)}</stringProp>
         <boolProp name="ThreadGroup.same_user_on_next_iteration">true</boolProp>
         <stringProp name="ThreadGroup.on_sample_error">continue</stringProp>
         <boolProp name="ThreadGroup.scheduler">true</boolProp>
-        <stringProp name="ThreadGroup.duration">630</stringProp>
+        <stringProp name="ThreadGroup.duration">${__P(api_duration_seconds,630)}</stringProp>
         <stringProp name="ThreadGroup.delay">0</stringProp>
         <elementProp name="ThreadGroup.main_controller" elementType="LoopController" guiclass="LoopControlPanel" testclass="LoopController" testname="Loop Controller">
           <stringProp name="LoopController.loops">-1</stringProp>
@@ -199,6 +575,13 @@ props.put(&quot;access_token&quot;, vars.get(&quot;access_token&quot;))</stringP
           </elementProp>
         </HTTPSamplerProxy>
         <hashTree>
+          <!-- Holds each read endpoint to API_READS_PER_SECOND across all threads. Every iteration calls each
+               endpoint once, so pacing this one paces them all. 0 removes the limit -->
+          <ConstantThroughputTimer guiclass="TestBeanGUI" testclass="ConstantThroughputTimer" testname="Read rate" enabled="true">
+            <intProp name="calcMode">4</intProp>
+            <stringProp name="throughput">${__groovy(double rate = (props.get('api_reads_per_second') ?: '0') as double; rate &gt; 0 ? rate * 60 : 1e9)}</stringProp>
+          </ConstantThroughputTimer>
+          <hashTree/>
           <HeaderManager guiclass="HeaderPanel" testclass="HeaderManager" testname="Authorization Header" enabled="true">
             <collectionProp name="HeaderManager.headers">
               <elementProp name="" elementType="Header">
