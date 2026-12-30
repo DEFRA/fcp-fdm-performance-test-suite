@@ -22,7 +22,7 @@
         </elementProp>
       </SetupThreadGroup>
       <hashTree>
-        <IfController guiclass="IfControllerGui" testclass="IfController" testname="Run pre-requisite simulate messages API" enabled="true">
+        <IfController guiclass="IfControllerPanel" testclass="IfController" testname="Run pre-requisite simulate messages API" enabled="true">
           <!-- Run unless -Jdisable_events=true -->
           <stringProp name="IfController.condition">${__groovy(!'true'.equalsIgnoreCase(props.get('disable_events')))}</stringProp>
           <boolProp name="IfController.evaluateAll">false</boolProp>
@@ -45,7 +45,7 @@
         </hashTree>
 
         <!-- Get Microsoft Entra Token -->
-        <IfController guiclass="IfControllerGui" testclass="IfController" testname="Get token if auth enabled" enabled="true">
+        <IfController guiclass="IfControllerPanel" testclass="IfController" testname="Get token if auth enabled" enabled="true">
           <stringProp name="IfController.condition">${__groovy('true'.equalsIgnoreCase(props.get('auth_enabled')))}</stringProp>
           <boolProp name="IfController.evaluateAll">false</boolProp>
         </IfController>
