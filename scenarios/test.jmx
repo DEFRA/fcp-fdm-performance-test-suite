@@ -131,33 +131,46 @@ props.put(&quot;access_token&quot;, vars.get(&quot;access_token&quot;))</stringP
             <stringProp name="parameters"></stringProp>
             <stringProp name="filename"></stringProp>
             <stringProp name="cacheKey">true</stringProp>
-            <stringProp name="script">// Split the repetitions evenly across the publishers, and work out how many records and events to expect
-long repetitions = (props.get('ingest_repetitions') ?: '230') as long
-long publishers = Math.max(1L, Math.min((props.get('ingest_publishers') ?: '10') as long, repetitions))
-long eventsPerRepetition = (props.get('ingest_events_per_repetition') ?: '44') as long
-String recordsPerRepetition = props.get('ingest_records_per_repetition') ?: 'messages:13,documents:3,crm:3,payments:6'
+            <stringProp name="script">try {
+    // Split the repetitions evenly across the publishers, and work out how many records and events to expect
+    long repetitions = (props.get('ingest_repetitions') ?: '230') as long
+    long publishers = Math.max(1L, Math.min((props.get('ingest_publishers') ?: '10') as long, repetitions))
+    long eventsPerRepetition = (props.get('ingest_events_per_repetition') ?: '44') as long
+    long timeoutSeconds = (props.get('ingest_timeout_seconds') ?: '600') as long
+    long pollIntervalMs = (props.get('ingest_poll_interval_ms') ?: '2000') as long
+    if (repetitions &lt; 1 || timeoutSeconds &lt; 1 || pollIntervalMs &lt; 0) {
+        throw new IllegalArgumentException('repetitions and timeout must be at least 1, and the poll interval cannot be negative')
+    }
+    String recordsPerRepetition = props.get('ingest_records_per_repetition') ?: 'messages:13,documents:3,crm:3,payments:6'
 
-def collections = []
-recordsPerRepetition.split(',').each { entry -&gt;
-    def (name, count) = entry.trim().split(':')
-    collections &lt;&lt; name
-    vars.put('expected_' + name, String.valueOf((count as long) * repetitions))
-}
+    def collections = []
+    recordsPerRepetition.split(',').each { entry -&gt;
+        def (name, count) = entry.trim().split(':')
+        collections &lt;&lt; name
+        vars.put('expected_' + name, String.valueOf((count as long) * repetitions))
+    }
 
-vars.put('collections', collections.join(','))
-vars.put('repetitions', String.valueOf(repetitions))
-vars.put('publishers', String.valueOf(publishers))
-vars.put('expected_events', String.valueOf(eventsPerRepetition * repetitions))
-vars.put('ingest_error', '')
-vars.put('ingest_start', '')
+    vars.put('collections', collections.join(','))
+    vars.put('repetitions', String.valueOf(repetitions))
+    vars.put('publishers', String.valueOf(publishers))
+    vars.put('expected_events', String.valueOf(eventsPerRepetition * repetitions))
+    vars.put('ingest_error', '')
+    vars.put('ingest_start', '')
 
-// Two passes over the collections: the first reads the baseline, the second checks nothing is still arriving
-vars.put('phase', 'baseline')
-vars.put('pass', '1')
-vars.put('collection_index', '0')
-vars.put('collection', collections[0])
-vars.put('delay_ms', '0')
-log.info('Ingestion test: ' + repetitions + ' repetitions across ' + publishers + ' publishers, expecting ' + eventsPerRepetition * repetitions + ' events')</stringProp>
+    // Two passes over the collections: the first reads the baseline, the second checks nothing is still arriving
+    vars.put('phase', 'baseline')
+    vars.put('pass', '1')
+    vars.put('collection_index', '0')
+    vars.put('collection', collections[0])
+    vars.put('delay_ms', '0')
+    log.info('Ingestion test: ' + repetitions + ' repetitions across ' + publishers + ' publishers, expecting ' + eventsPerRepetition * repetitions + ' events')
+} catch (Exception e) {
+    // No phase matches, so the test is skipped and 'Verify events ingested' reports the reason
+    SampleResult.setSuccessful(false)
+    log.error('Preparing ingestion test failed', e)
+    vars.put('ingest_error', 'Invalid ingestion settings: ' + e)
+    vars.put('phase', 'done')
+}</stringProp>
           </JSR223Sampler>
           <hashTree/>
           <WhileController guiclass="WhileControllerGui" testclass="WhileController" testname="Read baseline" enabled="true">
@@ -173,6 +186,8 @@ log.info('Ingestion test: ' + repetitions + ' repetitions across ' + publishers 
               <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
               <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
               <boolProp name="HTTPSampler.postBodyRaw">false</boolProp>
+              <stringProp name="HTTPSampler.connect_timeout">10000</stringProp>
+              <stringProp name="HTTPSampler.response_timeout">30000</stringProp>
               <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
                 <collectionProp name="Arguments.arguments"/>
               </elementProp>
@@ -198,44 +213,52 @@ log.info('Ingestion test: ' + repetitions + ' repetitions across ' + publishers 
                 <stringProp name="cacheKey">true</stringProp>
                 <stringProp name="script">import groovy.json.JsonSlurper
 
-// Lists are sorted newest first, so page 1 of size 1 is the newest record. Everything created after it
-// belongs to this test
-def collections = vars.get('collections').split(',')
-String collection = vars.get('collection')
-int index = vars.get('collection_index') as int
-boolean firstPass = vars.get('pass') == '1'
+try {
+    // Lists are sorted newest first, so page 1 of size 1 is the newest record. Everything created after it
+    // belongs to this test
+    def collections = vars.get('collections').split(',')
+    String collection = vars.get('collection')
+    int index = vars.get('collection_index') as int
+    boolean firstPass = vars.get('pass') == '1'
 
-if (prev.getResponseCode() != '200') {
-    vars.put('ingest_error', 'Could not read baseline for ' + collection + ' (HTTP ' + prev.getResponseCode() + ')')
-    vars.put('phase', 'done')
-    return
-}
-
-def records = new JsonSlurper().parseText(prev.getResponseDataAsString()).data.values().first()
-String newest = records ? records[0].created : ''
-
-if (firstPass) {
-    vars.put('baseline_' + collection, newest)
-} else if (newest != vars.get('baseline_' + collection)) {
-    vars.put('ingest_error', 'FODS is still ingesting other events (new ' + collection + ' are arriving). Wait for its queue to empty, then run again')
-    vars.put('phase', 'done')
-    return
-}
-
-vars.put('delay_ms', '0')
-index++
-if (index == collections.size()) {
-    index = 0
-    if (firstPass) {
-        vars.put('pass', '2')
-        vars.put('delay_ms', '5000')
-    } else {
-        vars.put('phase', 'publish')
-        vars.put('publisher', '1')
+    if (prev.getResponseCode() != '200') {
+        vars.put('ingest_error', 'Could not read baseline for ' + collection + ' (HTTP ' + prev.getResponseCode() + ')')
+        vars.put('phase', 'done')
+        return
     }
-}
-vars.put('collection_index', String.valueOf(index))
-vars.put('collection', collections[index])</stringProp>
+
+    def records = new JsonSlurper().parseText(prev.getResponseDataAsString()).data.values().first()
+    String newest = records ? records[0].created : ''
+
+    if (firstPass) {
+        vars.put('baseline_' + collection, newest)
+    } else if (newest != vars.get('baseline_' + collection)) {
+        vars.put('ingest_error', 'FODS is still ingesting other events (new ' + collection + ' are arriving). Wait for its queue to empty, then run again')
+        vars.put('phase', 'done')
+        return
+    }
+
+    vars.put('delay_ms', '0')
+    index++
+    if (index == collections.size()) {
+        index = 0
+        if (firstPass) {
+            vars.put('pass', '2')
+            vars.put('delay_ms', '5000')
+        } else {
+            vars.put('phase', 'publish')
+            vars.put('publisher', '1')
+        }
+    }
+    vars.put('collection_index', String.valueOf(index))
+    vars.put('collection', collections[index])
+} catch (Exception e) {
+    // JMeter only logs script errors, so without this the loop would never end
+    prev.setSuccessful(false)
+    log.error('Reading baseline failed', e)
+    vars.put('ingest_error', 'Reading baseline failed for ' + vars.get('collection') + ': ' + e)
+    vars.put('phase', 'done')
+}</stringProp>
               </JSR223PostProcessor>
               <hashTree/>
             </hashTree>
@@ -264,6 +287,8 @@ vars.put('collection', collections[index])</stringProp>
                   <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
                   <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
                   <boolProp name="HTTPSampler.postBodyRaw">false</boolProp>
+                  <stringProp name="HTTPSampler.connect_timeout">10000</stringProp>
+                  <stringProp name="HTTPSampler.response_timeout">30000</stringProp>
                   <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
                     <collectionProp name="Arguments.arguments"/>
                   </elementProp>
@@ -321,6 +346,8 @@ vars.put('publisher', String.valueOf(publisher + 1))</stringProp>
                   <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
                   <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
                   <boolProp name="HTTPSampler.postBodyRaw">false</boolProp>
+                  <stringProp name="HTTPSampler.connect_timeout">10000</stringProp>
+                  <stringProp name="HTTPSampler.response_timeout">30000</stringProp>
                   <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
                     <collectionProp name="Arguments.arguments"/>
                   </elementProp>
@@ -346,35 +373,43 @@ vars.put('publisher', String.valueOf(publisher + 1))</stringProp>
                     <stringProp name="cacheKey">true</stringProp>
                     <stringProp name="script">import groovy.json.JsonSlurper
 
-// The page number is the number of records expected, with one record per page. Once that record is newer
-// than the baseline, all the expected records exist
-def collections = vars.get('collections').split(',')
-String collection = vars.get('collection')
-int index = vars.get('collection_index') as int
+try {
+    // The page number is the number of records expected, with one record per page. Once that record is newer
+    // than the baseline, all the expected records exist
+    def collections = vars.get('collections').split(',')
+    String collection = vars.get('collection')
+    int index = vars.get('collection_index') as int
 
-if (prev.getResponseCode() == '200') {
-    def records = new JsonSlurper().parseText(prev.getResponseDataAsString()).data.values().first()
-    if (records &amp;&amp; records[0].created &gt; vars.get('baseline_' + collection)) {
-        index++
-        if (index == collections.size()) {
-            index = 0
-            vars.put('phase', 'count')
-            vars.put('page', '1')
-            vars.put('counted_events', '0')
-            vars.put('first_received', '')
-            vars.put('last_received', '')
-            vars.put('delay_ms', '0')
+    if (prev.getResponseCode() == '200') {
+        def records = new JsonSlurper().parseText(prev.getResponseDataAsString()).data.values().first()
+        if (records &amp;&amp; records[0].created &gt; vars.get('baseline_' + collection)) {
+            index++
+            if (index == collections.size()) {
+                index = 0
+                vars.put('phase', 'count')
+                vars.put('page', '1')
+                vars.put('counted_events', '0')
+                vars.put('first_received', '')
+                vars.put('last_received', '')
+                vars.put('delay_ms', '0')
+            }
+            vars.put('collection_index', String.valueOf(index))
+            vars.put('collection', collections[index])
+            return
         }
-        vars.put('collection_index', String.valueOf(index))
-        vars.put('collection', collections[index])
-        return
     }
-}
 
-long elapsedMs = prev.getEndTime() - (vars.get('ingest_start') as long)
-if (elapsedMs &gt;= ((props.get('ingest_timeout_seconds') ?: '600') as long) * 1000) {
+    long elapsedMs = prev.getEndTime() - (vars.get('ingest_start') as long)
+    if (elapsedMs &gt;= ((props.get('ingest_timeout_seconds') ?: '600') as long) * 1000) {
+        prev.setSuccessful(false)
+        vars.put('ingest_error', 'Timed out after ' + elapsedMs.intdiv(1000) + 's waiting for ' + vars.get('expected_' + collection) + ' ' + collection)
+        vars.put('phase', 'done')
+    }
+} catch (Exception e) {
+    // JMeter only logs script errors, so without this the loop would never end
     prev.setSuccessful(false)
-    vars.put('ingest_error', 'Timed out after ' + elapsedMs.intdiv(1000) + 's waiting for ' + vars.get('expected_' + collection) + ' ' + collection)
+    log.error('Checking records failed', e)
+    vars.put('ingest_error', 'Checking records failed for ' + vars.get('collection') + ': ' + e)
     vars.put('phase', 'done')
 }</stringProp>
                   </JSR223PostProcessor>
@@ -396,6 +431,8 @@ if (elapsedMs &gt;= ((props.get('ingest_timeout_seconds') ?: '600') as long) * 1
               <boolProp name="HTTPSampler.follow_redirects">true</boolProp>
               <boolProp name="HTTPSampler.use_keepalive">true</boolProp>
               <boolProp name="HTTPSampler.postBodyRaw">false</boolProp>
+              <stringProp name="HTTPSampler.connect_timeout">10000</stringProp>
+              <stringProp name="HTTPSampler.response_timeout">30000</stringProp>
               <elementProp name="HTTPsampler.Arguments" elementType="Arguments" guiclass="HTTPArgumentsPanel" testclass="Arguments" testname="User Defined Variables" enabled="true">
                 <collectionProp name="Arguments.arguments"/>
               </elementProp>
@@ -421,64 +458,77 @@ if (elapsedMs &gt;= ((props.get('ingest_timeout_seconds') ?: '600') as long) * 1
                 <stringProp name="cacheKey">true</stringProp>
                 <stringProp name="script">import groovy.json.JsonSlurper
 
-// Page through every record this test created, counting its events and finding the first and last time
-// FODS received one. These are FODS's own timestamps, so polling doesn't affect them
-def collections = vars.get('collections').split(',')
-String collection = vars.get('collection')
-int index = vars.get('collection_index') as int
-long expected = vars.get('expected_events') as long
-long counted = vars.get('counted_events') as long
-long elapsedMs = prev.getEndTime() - (vars.get('ingest_start') as long)
-boolean timedOut = elapsedMs &gt;= ((props.get('ingest_timeout_seconds') ?: '600') as long) * 1000
+try {
+    // Page through every record this test created, counting its events and finding the first and last time
+    // FODS received one. These are FODS's own timestamps, so polling doesn't affect them
+    def collections = vars.get('collections').split(',')
+    String collection = vars.get('collection')
+    int index = vars.get('collection_index') as int
+    long expected = vars.get('expected_events') as long
+    long counted = vars.get('counted_events') as long
+    long elapsedMs = prev.getEndTime() - (vars.get('ingest_start') as long)
+    boolean timedOut = elapsedMs &gt;= ((props.get('ingest_timeout_seconds') ?: '600') as long) * 1000
 
-vars.put('delay_ms', '0')
+    vars.put('delay_ms', '0')
 
-if (prev.getResponseCode() != '200') {
-    vars.put('ingest_error', 'Could not count events in ' + collection + ' (HTTP ' + prev.getResponseCode() + ')')
-    vars.put('phase', 'done')
-    return
-}
-
-def records = new JsonSlurper().parseText(prev.getResponseDataAsString()).data.values().first()
-def created = records.findAll { it.created &gt; vars.get('baseline_' + collection) }
-def received = created.collectMany { it.events*.received }
-
-counted += received.size()
-vars.put('counted_events', String.valueOf(counted))
-if (received) {
-    String first = vars.get('first_received')
-    String last = vars.get('last_received')
-    vars.put('first_received', first ? [first, received.min()].min() : received.min())
-    vars.put('last_received', last ? [last, received.max()].max() : received.max())
-}
-
-if (created.size() == 100) {
-    vars.put('page', String.valueOf((vars.get('page') as long) + 1))
-    return
-}
-
-vars.put('page', '1')
-index++
-if (index == collections.size()) {
-    index = 0
-    if (counted == expected) {
-        vars.put('phase', 'done')
-    } else if (counted &gt; expected) {
-        vars.put('ingest_error', 'Counted ' + counted + ' events but expected ' + expected + '. Either something else published events during the test, or the expected counts no longer match the stub')
-        vars.put('phase', 'done')
-    } else if (timedOut) {
-        vars.put('ingest_error', 'Only ' + counted + ' of ' + expected + ' events were added to records. Check the FODS logs and dead letter queue')
-        vars.put('phase', 'done')
-    } else {
-        // The last few events update records that already exist, so may still be arriving: count again
-        vars.put('counted_events', '0')
-        vars.put('first_received', '')
-        vars.put('last_received', '')
-        vars.put('delay_ms', props.get('ingest_poll_interval_ms') ?: '2000')
+    if (prev.getResponseCode() != '200') {
+        if (timedOut) {
+            vars.put('ingest_error', 'Could not count events in ' + collection + ' (HTTP ' + prev.getResponseCode() + ')')
+            vars.put('phase', 'done')
+        } else {
+            // Nothing has been added up for this page yet, so request it again after a delay
+            vars.put('delay_ms', props.get('ingest_poll_interval_ms') ?: '2000')
+        }
+        return
     }
-}
-vars.put('collection_index', String.valueOf(index))
-vars.put('collection', collections[index])</stringProp>
+
+    def records = new JsonSlurper().parseText(prev.getResponseDataAsString()).data.values().first()
+    def created = records.findAll { it.created &gt; vars.get('baseline_' + collection) }
+    def received = created.collectMany { it.events*.received }
+
+    counted += received.size()
+    vars.put('counted_events', String.valueOf(counted))
+    if (received) {
+        String first = vars.get('first_received')
+        String last = vars.get('last_received')
+        vars.put('first_received', first ? [first, received.min()].min() : received.min())
+        vars.put('last_received', last ? [last, received.max()].max() : received.max())
+    }
+
+    if (created.size() == 100) {
+        vars.put('page', String.valueOf((vars.get('page') as long) + 1))
+        return
+    }
+
+    vars.put('page', '1')
+    index++
+    if (index == collections.size()) {
+        index = 0
+        if (counted == expected) {
+            vars.put('phase', 'done')
+        } else if (counted &gt; expected) {
+            vars.put('ingest_error', 'Counted ' + counted + ' events but expected ' + expected + '. Either something else published events during the test, or the expected counts no longer match the stub')
+            vars.put('phase', 'done')
+        } else if (timedOut) {
+            vars.put('ingest_error', 'Only ' + counted + ' of ' + expected + ' events were added to records. Check the FODS logs and dead letter queue')
+            vars.put('phase', 'done')
+        } else {
+            // The last few events update records that already exist, so may still be arriving: count again
+            vars.put('counted_events', '0')
+            vars.put('first_received', '')
+            vars.put('last_received', '')
+            vars.put('delay_ms', props.get('ingest_poll_interval_ms') ?: '2000')
+        }
+    }
+    vars.put('collection_index', String.valueOf(index))
+    vars.put('collection', collections[index])
+} catch (Exception e) {
+    // JMeter only logs script errors, so without this the loop would never end
+    prev.setSuccessful(false)
+    log.error('Counting events failed', e)
+    vars.put('ingest_error', 'Counting events failed for ' + vars.get('collection') + ': ' + e)
+    vars.put('phase', 'done')
+}</stringProp>
               </JSR223PostProcessor>
               <hashTree/>
             </hashTree>
