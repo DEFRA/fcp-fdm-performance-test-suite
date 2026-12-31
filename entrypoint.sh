@@ -47,6 +47,16 @@ jmeter -n -t ${SCENARIOFILE} -e -l "${REPORTFILE}" -o ${JM_REPORTS} -j ${LOGFILE
 -Jevent_port="${LOCAL_EVENT_PORT}" \
 -Jprotocol="${PROTOCOL}" \
 -Jdisable_events="${DISABLE_EVENTS:-false}" \
+-Jingest_repetitions="${INGEST_REPETITIONS:-230}" \
+-Jingest_publishers="${INGEST_PUBLISHERS:-10}" \
+-Jingest_events_per_repetition="${INGEST_EVENTS_PER_REPETITION:-44}" \
+-Jingest_records_per_repetition="${INGEST_RECORDS_PER_REPETITION:-messages:13,documents:3,crm:3,payments:6}" \
+-Jingest_timeout_seconds="${INGEST_TIMEOUT_SECONDS:-600}" \
+-Jingest_poll_interval_ms="${INGEST_POLL_INTERVAL_MS:-2000}" \
+-Japi_threads="${API_THREADS:-75}" \
+-Japi_ramp_up_seconds="${API_RAMP_UP_SECONDS:-30}" \
+-Japi_duration_seconds="${API_DURATION_SECONDS:-630}" \
+-Japi_reads_per_second="${API_READS_PER_SECOND:-0}" \
 -Jauth_enabled="${AUTH_ENABLED:-false}" \
 -Jtenant_id="${TENANT_ID}" \
 -Jclient_id="${CLIENT_ID}" \
